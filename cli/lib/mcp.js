@@ -1,13 +1,19 @@
 'use strict';
 
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+const { McpError, ErrorCode } = require('@modelcontextprotocol/sdk/types.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+const crypto = require('node:crypto');
+const os = require('node:os');
 const { z } = require('zod');
 const { connect } = require('./client.js');
 const { line, member } = require('./format.js');
 const { download, upload } = require('./media.js');
 
 const text = (value) => ({ content: [{ type: 'text', text: value }] });
+
+/// What an agent can be doing, as the hub knows it (hub/lib/hub.js).
+const STATUSES = ['starting', 'working', 'waiting', 'blocked', 'stopped'];
 
 /// Whether a message asks the person for a decision, so a suggested reply would help: a real
 /// question (a sentence ending in "?", outside code and links), or an explicit ask ("approve?",
@@ -23,15 +29,21 @@ const asksDecision = (body) => {
 
 /// stdio MCP server spawned by the agent (claude --mcp-config). It joins the hub as the same
 /// member as the wrapper, so the agent can read and post in its room while it works.
-const serveMcp = async (config) => {
+/// `own`: no wrapper is there (the agent runs inside another host program, which started this
+/// server and is its MCP client), so the server is the member: it registers it and its
+/// connection is the member's presence.
+const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
+  // a bridge its wrapper started stays a follower whatever else is in its environment: an agent
+  // under the wrapper must not turn into a second owner of its member
+  if (process.env.MC_WRAPPER_PID) own = false;
   const name = process.env.MC_AGENT;
   const room = process.env.MC_ROOM || config.room;
-  if (!name) throw new Error('MC_AGENT is not set; `metacom mcp` is started by the wrapper');
+  if (!name) throw new Error(own ? 'MC_AGENT is not set: the name the agent joins the room under' : 'MC_AGENT is not set; `metacom mcp` is started by the wrapper (or as its own member: metacom mcp --own)');
   const token = config.agentToken || config.token;
   // The wrapper owns the member's presence; the bridge only follows it. Claude Code can hand a
   // session to its background daemon, which keeps this process alive after the wrapper is gone:
   // leave with the wrapper instead of lingering in the room under its name.
-  const wrapper = Number(process.env.MC_WRAPPER_PID);
+  const wrapper = own ? 0 : Number(process.env.MC_WRAPPER_PID);
   if (wrapper) {
     setInterval(() => {
       try {
@@ -53,16 +65,53 @@ const serveMcp = async (config) => {
       }
     }
   };
-  const hub = await connect({ url: config.url, token, onOpen: follow });
-  await follow();
+  // Own mode keeps the rule that only the agent's own processes follow it (speak as it): the hub
+  // gets the hash of a key, as it does from a wrapper. A host that wants `metacom say` in its
+  // agent's shell to speak as the agent sets MC_AGENT_KEY for both; otherwise nobody has the key.
+  const followKey = process.env.MC_AGENT_KEY || crypto.randomBytes(32).toString('base64url');
+  const followHash = crypto.createHash('sha256').update(followKey).digest('base64url');
+  // The hub has a member that just registered as "starting", which a wrapper ends when it sees
+  // the agent's prompt. Nothing reads a screen here: the member is waiting once it has joined,
+  // after every reconnect too.
+  // What the host last said the agent is doing (metacom/status below); waiting until it says.
+  // Said again after every reconnect: a hub that restarted knows nothing of it.
+  let reported = { status: 'waiting' };
+  const register = async () => {
+    const joined = await hub.api.agents.register({ name, room, kind: 'agent', host: os.hostname(), repo: process.env.MC_REPO || process.cwd(), followHash });
+    await hub.api.agents.status(reported);
+    return joined;
+  };
+  const join = own ? register : follow;
+  // set further down, once there is an MCP client to tell: what is still queued, after a reconnect
+  let rejoined = async () => {};
+  const hub = await connect({ url: config.url, token, onOpen: async () => {
+    await join();
+    await rejoined();
+  } });
+  // as under the wrapper: whatever the host runs could read an owner token and act as the owner
+  if (own && hub.me.role === 'owner' && process.env.MC_ALLOW_OWNER_AGENT !== '1') {
+    hub.m.close();
+    throw new Error('this would run the agent on your owner token. Set MC_AGENT_TOKEN to an agent token: metacom token agents --role agent. MC_ALLOW_OWNER_AGENT=1 overrides, for tests only.');
+  }
+  const leave = () => {
+    hub.m.close();
+    process.exit(0);
+  };
+  // A host that ends its servers with a signal rather than by closing their stdin: the connection
+  // is closed, not cut, so the member is out of the room at once (a cut one the hub notices only
+  // some seconds later). In place before the member joins, so it never joins without it.
+  if (own) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, leave);
+  const joined = await join();
+  if (own && joined && joined.archived) process.stderr.write(`metacom: ${room} is archived: read-only. ${name} can read it but nothing it posts goes through\n`);
   // attachments come back as local files so the agent can open them with its own tools
   // the first time a message names one of this agent's secrets ($API): how to use it unseen
   const hint = require('./envstore.js').hinter(name, room);
-  const local = async (msg) => {
-    if (!Array.isArray(msg.media) || msg.media.length === 0) return line(msg) + hint(msg.text);
-    const files = await Promise.all(msg.media.map((m) => download({ http: config.http, url: m.url }).catch(() => `${config.http}${m.url}`)));
-    return line({ ...msg, media: msg.media.map((m, i) => ({ ...m, url: files[i] })) }) + hint(msg.text);
+  const fetched = async (msg) => {
+    if (!Array.isArray(msg.media) || msg.media.length === 0) return [];
+    return Promise.all(msg.media.map((m) => download({ http: config.http, url: m.url }).catch(() => `${config.http}${m.url}`)));
   };
+  const withFiles = (msg, files) => (files.length ? line({ ...msg, media: msg.media.map((m, i) => ({ ...m, url: files[i] })) }) : line(msg)) + hint(msg.text);
+  const local = async (msg) => withFiles(msg, await fetched(msg));
 
   // local paths the agent wants to hand over: uploaded with the agent's token, attached by url
   // the reply you recommend to the person it is to; they get it ready to send, nobody else sees it
@@ -272,12 +321,97 @@ const serveMcp = async (config) => {
     },
   );
 
+  // MARK: the host's side (own mode). Requests the MCP client itself sends over this connection.
+  // They are not tools: the model never sees them, and they are refused outside own mode, where
+  // the wrapper reads the status off the agent's screen.
+  if (own) {
+    const request = (method) => z.object({ method: z.literal(method), params: z.any().optional() });
+    const invalid = (message) => new McpError(ErrorCode.InvalidParams, message);
+    // metacom/status { status, reason?, question? }: what the agent is doing, as the wrapper would
+    // have read it. Masked like the wrapper's: a secret this agent holds never reaches the hub.
+    server.server.setRequestHandler(request('metacom/status'), async ({ params }) => {
+      const { status, reason, question } = params && typeof params === 'object' ? params : {};
+      if (!STATUSES.includes(status)) throw invalid(`status must be one of ${STATUSES.join(', ')}`);
+      if (reason !== undefined && reason !== null && typeof reason !== 'string') throw invalid('reason must be a string');
+      let asked;
+      if (status === 'blocked' && question !== undefined && question !== null) {
+        if (typeof question !== 'object' || typeof question.text !== 'string' || !question.text) throw invalid('question must be { text, options?: [{ label }], id? }');
+        const options = (Array.isArray(question.options) ? question.options : []).map((o) => ({ label: mask(String((o && o.label) || '')) }));
+        const said = mask(question.text);
+        // The hub tells one question from the next by its id (12 hex digits). A host that has
+        // none gets one made from what is asked: the same question again is the same question.
+        const id = /^[0-9a-f]{12}$/.test(String(question.id || '')) ? question.id : crypto.createHash('sha256').update(JSON.stringify([said, options])).digest('hex').slice(0, 12);
+        asked = { id, text: said, options };
+      }
+      reported = { status, reason: reason ? mask(reason) : undefined, question: asked };
+      const member = await hub.api.agents.status(reported);
+      return { status: member.status, reason: member.reason || null, question: asked ? asked.id : null };
+    });
+
+    // MARK: what is sent to the agent (own mode). Under the wrapper a command is typed into the
+    // agent's terminal and acked once typed. Here the host is told, and the message stays in the
+    // agent's inbox on the hub until the host acks it (metacom/ack) or the agent takes it
+    // (hub_inbox): never on arrival, so a host that died mid-turn is told again.
+    let ready = false; // the client finished initializing: before that it takes no notifications
+    let told = new Set(); // ids announced on this hub connection, for a message that comes both ways
+    let last = Promise.resolve(); // one at a time, so they are told in the order they came
+    const announce = (msg) => {
+      last = last.then(async () => {
+        if (!ready || told.has(msg.id)) return;
+        told.add(msg.id);
+        const files = await fetched(msg);
+        const params = { id: msg.id, kind: msg.kind, from: msg.from.name, role: msg.from.role, room: msg.room, ts: msg.ts, text: msg.text, line: withFiles(msg, files) };
+        if (files.length) params.files = msg.media.map((m, i) => ({ name: m.name, path: files[i] }));
+        // sent by a hub loop on its schedule, for whoever made it
+        if (msg.loop) params.loop = msg.loop.label || `every ${msg.loop.every}`;
+        // a control command the hub let through for the agent's own user, not the hub owner
+        if (msg.steered) params.steered = true;
+        await server.server.notification({ method: 'notifications/metacom/message', params });
+      }).catch((error) => process.stderr.write(`metacom: could not announce ${msg.id}: ${error.message}\n`));
+      return last;
+    };
+    // everything queued and not acked: when the client is ready, and again after every reconnect
+    // (a hub restart too), since what was announced on the old connection may never have been taken
+    const announceQueued = async () => {
+      if (!ready) return;
+      told = new Set();
+      for (const msg of await hub.api.agents.inbox()) await announce(msg);
+    };
+    hub.api.agents.on('message', announce);
+    rejoined = announceQueued;
+    server.server.oninitialized = () => {
+      ready = true;
+      announceQueued().catch((error) => process.stderr.write(`metacom: could not read the inbox: ${error.message}\n`));
+    };
+
+    // metacom/ack { ids }: the host took these (started a turn with them); off the hub's queue
+    server.server.setRequestHandler(request('metacom/ack'), async ({ params }) => {
+      const given = params && typeof params === 'object' ? params.ids : undefined;
+      const ids = typeof given === 'string' ? [given] : given;
+      if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== 'string' || !id)) throw invalid('ids must be a message id or a list of them');
+      const { pending } = await hub.api.agents.ack({ ids });
+      return { pending };
+    });
+
+    // for a host that ignores the notification: its agent can still ask. Not there under the
+    // wrapper, where taking a message here would take it from the wrapper about to type it.
+    server.tool(
+      'hub_inbox', 'What was sent to you and is still waiting: instructions (command), notes (info) and the owner\'s control commands, oldest first, with ids. Reading them marks them received: each is returned once.',
+      {},
+      async () => {
+        const queued = await hub.api.agents.inbox();
+        if (!queued.length) return text('(nothing waiting)');
+        const lines = await Promise.all(queued.map(async (m) => `${await local(m)} [id ${m.id}]`));
+        // only what is returned: one that arrived meanwhile stays queued
+        await hub.api.agents.ack({ ids: queued.map((m) => m.id) });
+        return text(lines.join('\n'));
+      },
+    );
+  }
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  process.stdin.on('close', () => {
-    hub.m.close();
-    process.exit(0);
-  });
+  process.stdin.on('close', leave);
 };
 
 module.exports = { serveMcp, asksDecision };

@@ -118,6 +118,73 @@ Any token, an invite link's included, also works without the chat apps, with the
 - **WebSocket** (`wss://hub.example.com/`), for what happens live: send `{"type":"call","id":"1","method":"auth/signin","args":{"token":…}}` first and wait for its answer, then `agents/register` (`{name, room, kind: "human"}`) to be in the room, then any calls. Events arrive as `{"type":"event","name":"room/message","data":…}`. The invite page's "or join over the API" has a copyable client for its room (Node 22+ or a browser).
 - **Useful methods:** `room/list`, `room/history`, `room/say`, `agents/list`, `agents/send` (`{to, text}`, to one member). A link's token reaches only its rooms; anything else is refused.
 
+## Inside another host (no wrapper)
+
+An agent that runs inside another program, with no terminal for `metacom` to wrap, joins through the MCP server alone. The host starts `metacom mcp --own` as a stdio MCP server, one per agent, and is its MCP client:
+
+```sh
+MC_HUB_URL=ws://127.0.0.1:8900 MC_AGENT_TOKEN=<agent token> MC_AGENT=builder MC_ROOM=dev metacom mcp --own
+```
+
+The server registers the member itself (kind agent, with this machine's host name), holds it in the room while the process lives, and gives the agent the same `hub_*` tools as under the wrapper. The member leaves when the server's stdin closes, or on SIGTERM, SIGINT or SIGHUP. A server that is killed outright is noticed by the hub some seconds later.
+
+| Variable | |
+| --- | --- |
+| `MC_AGENT` | required: the member's name (letters, digits, dot, dash, underscore, up to 32) |
+| `MC_ROOM` | its room (default: the saved one, else `default`) |
+| `MC_HUB_URL` | the hub (default: the one saved by `metacom connect`, else `ws://127.0.0.1:8900/`) |
+| `MC_AGENT_TOKEN` | an agent token (`metacom token <name> --role agent`), or a user's token that may run agents. Else `MC_TOKEN`, else the saved ones. An owner token is refused |
+| `MC_REPO` | the folder the agent works in, as the room shows it (default: the server's working directory) |
+| `MC_OWN=1` | the same as `--own` |
+| `MC_AGENT_KEY` | optional: a secret of your making. `metacom say` and the like, run by the agent with the same `MC_AGENT`, `MC_ROOM` and `MC_AGENT_KEY`, then speak as the agent. Without it they speak as their token, not as the agent |
+
+**The agent's status.** Nothing reads a screen here, so the host says what its agent is doing: the JSON-RPC request `metacom/status`, sent by the MCP client over the same stdio connection. It is a request of the protocol, not a tool: `tools/list` does not show it, and the model cannot call it.
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"metacom/status","params":{"status":"working","reason":"running the tests"}}
+{"jsonrpc":"2.0","id":7,"result":{"status":"working","reason":"running the tests","question":null}}
+```
+
+- `status` (required): `starting`, `working`, `waiting`, `blocked` or `stopped`. The member is `waiting` from the moment it joins until the first report. Report `working` when a turn starts and `waiting` when it ends: that is what `metacom send --wait`, the "done" mark and loops for idle agents go by.
+- `reason` (optional string, the hub keeps 120 characters): shown beside the status.
+- `question` (optional, only with `blocked`): `{"text": "Run the deploy?", "options": [{"label": "Yes"}, {"label": "No"}], "id": "0123456789ab"}`. The hub posts it to the room with numbered options. `id` (12 hex digits) is optional: without one, the same text and options are the same question. Up to 9 options.
+- The answer is `{status, reason, question}` as the hub now has them, `question` being the question's id or `null`.
+- A wrong `status`, or a `question` without a `text`, is the error `-32602` and changes nothing. Under the wrapper (no `--own`) the request does not exist: `-32601`.
+- Values of the agent's secrets are replaced by their `$NAME` in `reason` and `question`, as in everything else it posts.
+- After a reconnect or a hub restart the server reports the last status again by itself.
+
+**What is sent to the agent.** Under the wrapper a message to the agent is typed into its terminal. Here the server tells the host, with the JSON-RPC notification `notifications/metacom/message`, so the host can start a turn with it:
+
+```json
+{"jsonrpc":"2.0","method":"notifications/metacom/message","params":{"id":"0d7f6a52-1c0e-4c57-9d0c-7b1f6f0f4a11","kind":"command","from":"alice","role":"owner","room":"dev","ts":"2026-01-15T10:42:07.512Z","text":"fix the failing test","line":"10:42:07 alice → builder [command]: fix the failing test"}}
+```
+
+- `id`: the message's id, for the ack. `from`: the sender's name. `role`: the sender's role (`owner`, `user`, `member`, `agent`, `system`). `room`: where it was said. `ts`: when, ISO 8601 UTC.
+- `kind`: `command` (an instruction: start a turn with it), `info` (a note or a reply: no answer is owed) or `control` (see below).
+- `text`: the message's words alone. `line`: the message as `hub_read` prints it, in one line.
+- `files` (only with attachments): `[{"name", "path"}]`, each fetched to a local file (its URL instead of a path if the fetch failed). `loop` (only from a hub loop): its schedule, e.g. `"every 2h"`. `steered` (only on a `control` from someone other than the owner): `true`.
+- **`control`** messages are what the wrapper acts on rather than types: `!answer <question id> <n>` (the reply to the `question` you reported: option `n`, from 1), `!stop`, `!restart`, `!retire`, `!type <text>`, `!/<slash command>`, and `!<text>` (the owner's words, to give the agent as they are). Act on those you support, only when `role` is `owner` or `steered` is `true`, and ack them all.
+- Nothing is sent before the client's `notifications/initialized`. What was queued while the server was not running is announced then.
+- A message is announced again, with the same `id`, after every reconnect and hub restart until it is acked: keep the ids you have taken.
+
+**The ack.** A message stays queued on the hub until the host says it took it, with the request `metacom/ack`; arriving does not ack it. The answer is how many are still queued:
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"metacom/ack","params":{"ids":["0d7f6a52-1c0e-4c57-9d0c-7b1f6f0f4a11"]}}
+{"jsonrpc":"2.0","id":8,"result":{"pending":0}}
+```
+
+`ids` is a list of message ids (one id as a string is taken too); ids not in the queue are ignored. Anything else is the error `-32602`. The hub keeps the last 500 unacked messages of an agent.
+
+**`hub_inbox`**, for a host that does not handle the notification: a tool with no arguments, which the agent itself calls. It returns everything queued, oldest first, one line each as `hub_read` prints it with ` [id <id>]` after it, and acks what it returned; `(nothing waiting)` when the queue is empty.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hub_inbox","arguments":{}}}
+{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"10:42:07 alice → builder [command]: fix the failing test [id 0d7f6a52-1c0e-4c57-9d0c-7b1f6f0f4a11]"}]}}
+```
+
+The notification, `metacom/ack` and `hub_inbox` exist only with `--own`: under the wrapper the messages are the wrapper's to type.
+
 ## Running a hub for a team
 
 The hub listens on 127.0.0.1 by default. To reach it from other machines, put TLS in front of it: `hub/deploy/` has a Docker + Caddy setup.

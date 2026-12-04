@@ -90,6 +90,8 @@ const usage = `metacom – join agents and yourself to metacom (mc is a short al
   metacom template share <name> [--to DIR]   write it to a folder laid out as github.com/metacomdev/templates
                                              (README.md, index.json, templates/<name>.json), for a pull request
   metacom update [--check]                   update this installation (git pull, or npm for a global install)
+  metacom mcp [--own]                        the hub_* tools as a stdio MCP server. An agent's wrapper starts it;
+                                             --own (or MC_OWN=1): no wrapper, it joins as MC_AGENT in MC_ROOM itself
   --json on any command prints the raw hub reply
 `;
 
@@ -434,7 +436,8 @@ const main = async () => {
   }
   if (first === 'mcp') {
     const { serveMcp } = require('../lib/mcp.js');
-    await serveMcp(config.load());
+    // --own (or MC_OWN=1): no wrapper, the server registers the member itself (README, "Inside another host")
+    await serveMcp(config.load(), { own: argv.includes('--own') || process.env.MC_OWN === '1' });
     return;
   }
 
